@@ -167,6 +167,10 @@ enum mt76_dma_wed_ind_reason {
 	MT_DMA_WED_IND_REASON_OLDPKT,
 };
 
+struct mt76_txwi_cache *mt76_get_txwi(struct mt76_dev *dev);
+int mt76_dma_add_tx_buf(struct mt76_dev *dev, struct mt76_queue *q,
+			struct mt76_queue_buf *buf, int nbufs,
+			struct mt76_txwi_cache *t);
 int mt76_dma_rx_poll(struct napi_struct *napi, int budget);
 void mt76_dma_attach(struct mt76_dev *dev);
 void mt76_dma_cleanup(struct mt76_dev *dev);

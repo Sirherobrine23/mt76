@@ -462,6 +462,7 @@ struct mt76_txwi_cache {
 
 	u8 qid;
 	u8 phy_idx;
+	bool direct;
 };
 
 struct mt76_rx_tid {
