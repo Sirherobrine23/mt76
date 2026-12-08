@@ -314,4 +314,11 @@ static inline void airoha_npu_wlan_disable_irq(struct airoha_npu *npu, int q)
 }
 #endif
 
+#if !(IS_BUILTIN(CONFIG_NET_AIROHA) || IS_MODULE(CONFIG_NET_AIROHA))
+static inline bool airoha_whnat_upstream_early(struct sk_buff *skb)
+{
+	return false;
+};
+#endif /* WHNAT */
+
 #endif /* AIROHA_OFFLOAD_H */
