@@ -79,7 +79,7 @@ __mt76_get_rxwi(struct mt76_dev *dev)
 	return t;
 }
 
-static struct mt76_txwi_cache *
+struct mt76_txwi_cache *
 mt76_get_txwi(struct mt76_dev *dev)
 {
 	struct mt76_txwi_cache *t = __mt76_get_txwi(dev);
@@ -89,6 +89,7 @@ mt76_get_txwi(struct mt76_dev *dev)
 
 	return mt76_alloc_txwi(dev);
 }
+EXPORT_SYMBOL_GPL(mt76_get_txwi);
 
 struct mt76_txwi_cache *
 mt76_get_rxwi(struct mt76_dev *dev)
@@ -387,6 +388,14 @@ mt76_dma_add_buf(struct mt76_dev *dev, struct mt76_queue *q,
 
 	return idx;
 }
+
+int mt76_dma_add_tx_buf(struct mt76_dev *dev, struct mt76_queue *q,
+			struct mt76_queue_buf *buf, int nbufs,
+			struct mt76_txwi_cache *t)
+{
+	return mt76_dma_add_buf(dev, q, buf, nbufs, 0, NULL, t);
+}
+EXPORT_SYMBOL_GPL(mt76_dma_add_tx_buf);
 
 static void
 mt76_dma_tx_cleanup_idx(struct mt76_dev *dev, struct mt76_queue *q, int idx,
@@ -695,6 +704,7 @@ mt76_dma_tx_queue_skb(struct mt76_phy *phy, struct mt76_queue *q,
 
 	t->phy_idx = phy->band_idx;
 	t->qid = qid;
+	t->direct = false;
 	txwi = mt76_get_txwi_ptr(dev, t);
 
 	skb->prev = skb->next = NULL;

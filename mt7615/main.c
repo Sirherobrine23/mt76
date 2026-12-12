@@ -211,6 +211,7 @@ static int mt7615_add_interface(struct ieee80211_hw *hw,
 	}
 	mvif->mt76.omac_idx = idx;
 
+	mvif->phy = phy;
 	mvif->mt76.band_idx = ext_phy;
 	mvif->mt76.wmm_idx = vif->type != NL80211_IFTYPE_AP;
 	mvif->mt76.wcid = &mvif->sta.wcid;
@@ -244,6 +245,16 @@ static int mt7615_add_interface(struct ieee80211_hw *hw,
 out:
 	mt7615_mutex_release(dev);
 
+	if (!ret && is_mt7615(&dev->mt76) && mt76_is_mmio(&dev->mt76) &&
+	    !mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+	    vif->type == NL80211_IFTYPE_AP) {
+		struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
+
+		if (wdev && wdev->netdev)
+			airoha_whnat_register_tx(wdev->netdev,
+						 mt7615_whnat_tx, vif);
+	}
+
 	return ret;
 }
 
@@ -255,6 +266,13 @@ static void mt7615_remove_interface(struct ieee80211_hw *hw,
 	struct mt7615_dev *dev = mt7615_hw_dev(hw);
 	struct mt7615_phy *phy = mt7615_hw_phy(hw);
 	int idx = msta->wcid.idx;
+
+	if (is_mt7615(&dev->mt76) && mt76_is_mmio(&dev->mt76)) {
+		struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
+
+		if (wdev && wdev->netdev)
+			airoha_whnat_unregister_tx(wdev->netdev);
+	}
 
 	mt7615_mutex_acquire(dev);
 
@@ -839,6 +857,7 @@ mt7615_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	case IEEE80211_AMPDU_TX_OPERATIONAL:
 		mtxq->aggr = true;
 		mtxq->send_bar = false;
+		set_bit(tid, &msta->wcid.ampdu_state);
 		ret = mt7615_mcu_add_tx_ba(dev, params, true);
 		ssn = mt7615_mac_get_sta_tid_sn(dev, msta->wcid.idx, tid);
 		ieee80211_send_bar(vif, sta->addr, tid,
@@ -847,6 +866,7 @@ mt7615_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
 	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
 		mtxq->aggr = false;
+		clear_bit(tid, &msta->wcid.ampdu_state);
 		ret = mt7615_mcu_add_tx_ba(dev, params, false);
 		break;
 	case IEEE80211_AMPDU_TX_START:

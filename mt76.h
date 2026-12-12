@@ -13,7 +13,7 @@
 #include <linux/leds.h>
 #include <linux/usb.h>
 #include <linux/average.h>
-#if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+#if (IS_BUILTIN(CONFIG_NET_VENDOR_AIROHA) || IS_MODULE(CONFIG_NET_VENDOR_AIROHA))
 #include <linux/soc/airoha/airoha_offload.h>
 #else
 #include "airoha_offload.h"
@@ -462,6 +462,7 @@ struct mt76_txwi_cache {
 
 	u8 qid;
 	u8 phy_idx;
+	bool direct;
 };
 
 struct mt76_rx_tid {
@@ -2239,9 +2240,5 @@ mt76_vif_link_phy(struct mt76_vif_link *mlink)
 
 	return ctx->phy;
 }
-
-#if IS_ENABLED(CONFIG_NET_AIROHA)
-bool en75_whnat_upstream_early(struct sk_buff *skb);
-#endif
 
 #endif

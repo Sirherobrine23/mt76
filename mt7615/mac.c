@@ -10,6 +10,7 @@
 #include <linux/devcoredump.h>
 #include <linux/etherdevice.h>
 #include <linux/timekeeping.h>
+#include <linux/unaligned.h>
 #include "mt7615.h"
 #include "../trace.h"
 #include "../dma.h"
@@ -1525,6 +1526,12 @@ mt7615_txwi_free(struct mt7615_dev *dev, struct mt76_txwi_cache *txwi)
 	if (!txwi->skb)
 		goto out;
 
+	if (txwi->direct) {
+		txwi->direct = false;
+		napi_consume_skb(txwi->skb, 1);
+		goto out;
+	}
+
 	txwi_data = (__le32 *)mt76_get_txwi_ptr(mdev, txwi);
 	val = le32_to_cpu(txwi_data[1]);
 	wcid = FIELD_GET(MT_TXD1_WLAN_IDX, val);
@@ -1533,6 +1540,212 @@ mt7615_txwi_free(struct mt7615_dev *dev, struct mt76_txwi_cache *txwi)
 out:
 	txwi->skb = NULL;
 	mt76_put_txwi(mdev, txwi);
+}
+
+unsigned int mt7615_whnat_tx(struct net_device *netdev,
+			     struct sk_buff_head *queue, void *priv)
+{
+	struct ieee80211_vif *vif = priv;
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	struct mt7615_phy *phy = mvif->phy;
+	struct mt7615_dev *dev = phy->dev;
+	struct mt76_dev *mdev = &dev->mt76;
+	struct mt76_phy *mphy = phy->mt76;
+	struct mt76_queue *q = mphy->q_tx[MT_TXQ_BE];
+	struct ieee80211_sta *last_sta = NULL;
+	u8 last_da[ETH_ALEN];
+	struct sk_buff_head fallback;
+	struct sk_buff *skb;
+	unsigned int sent = 0;
+	bool pm_awake = false;
+
+	if (!q || !is_mt7615(mdev) || !mt76_is_mmio(mdev) ||
+	    mtk_wed_device_active(&mdev->mmio.wed) ||
+	    vif->type != NL80211_IFTYPE_AP ||
+	    test_bit(MT76_RESET, &mphy->state) ||
+	    test_bit(MT76_MCU_RESET, &mdev->phy.state))
+		return 0;
+
+	if (dev->pm.enable) {
+		if (!mt76_connac_pm_ref(mphy, &dev->pm))
+			return 0;
+		pm_awake = true;
+	}
+
+	__skb_queue_head_init(&fallback);
+	rcu_read_lock();
+	spin_lock_bh(&q->lock);
+
+	while ((skb = __skb_dequeue(queue))) {
+		struct mt76_queue_buf buf[MT_CT_DMA_BUF_NUM] = {};
+		struct mt76_connac_fw_txp *txp;
+		struct mt76_txwi_cache *t;
+		struct ieee80211_sta *sta;
+		struct mt7615_sta *msta;
+		struct mt76_wcid *wcid;
+		u8 *rept_wds_wcid;
+		u8 fc_stype, q_idx, tid;
+		u16 ethertype;
+		dma_addr_t addr;
+		bool has_key;
+		__le32 *txwi;
+		int id;
+		u32 val;
+
+		if (unlikely(skb->len < ETH_HLEN || skb_is_nonlinear(skb)))
+			goto defer;
+
+		if (unlikely(is_multicast_ether_addr(skb->data)))
+			goto defer;
+
+		ethertype = get_unaligned_be16(&skb->data[12]);
+		if (unlikely(ethertype == ETH_P_PAE ||
+			     ethertype == ETH_P_PREAUTH))
+			goto defer;
+
+		if (last_sta && ether_addr_equal(skb->data, last_da)) {
+			sta = last_sta;
+		} else {
+			sta = ieee80211_find_sta(vif, skb->data);
+			if (!sta)
+				goto defer;
+			ether_addr_copy(last_da, skb->data);
+			last_sta = sta;
+		}
+
+		msta = (struct mt7615_sta *)sta->drv_priv;
+		wcid = &msta->wcid;
+
+		if (unlikely(!wcid->sta ||
+			     test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
+			     test_bit(MT_WCID_FLAG_4ADDR, &wcid->flags) ||
+			     !test_bit(MT_WCID_FLAG_HDR_TRANS, &wcid->flags)))
+			goto defer;
+
+		has_key = wcid->hw_key_idx != (u8)-1;
+		if (unlikely(mvif->mt76.cipher && !has_key))
+			goto defer;
+
+		tid = sta->wme ?
+		      (skb->priority & IEEE80211_QOS_CTL_TID_MASK) : 0;
+		/* Let mac80211 establish the TX BA session first. */
+		if (unlikely(sta->wme && !test_bit(tid, &wcid->ampdu_state)))
+			goto defer;
+
+		if (unlikely(q->queued + 1 >= q->ndesc - 1))
+			goto defer;
+
+		t = mt76_get_txwi(mdev);
+		if (unlikely(!t))
+			goto defer;
+
+		id = mt76_token_get(mdev, &t);
+		if (unlikely(id < 0)) {
+			mt76_put_txwi(mdev, t);
+			goto defer;
+		}
+
+		addr = dma_map_single(mdev->dma_dev, skb->data, skb->len,
+				      DMA_TO_DEVICE);
+		if (unlikely(dma_mapping_error(mdev->dma_dev, addr))) {
+			mt76_token_put(mdev, id);
+			mt76_put_txwi(mdev, t);
+			goto defer;
+		}
+
+		t->phy_idx = mphy->band_idx;
+		t->qid = MT_TXQ_BE;
+		t->skb = skb;
+		t->direct = true;
+
+		txwi = (__le32 *)mt76_get_txwi_ptr(mdev, t);
+		dma_sync_single_for_cpu(mdev->dma_dev, t->dma_addr,
+					mdev->drv->txwi_size, DMA_TO_DEVICE);
+
+		q_idx = mvif->mt76.wmm_idx * MT7615_MAX_WMM_SETS +
+			mt7615_lmac_mapping(dev, IEEE80211_AC_BE);
+		fc_stype = sta->wme ? (IEEE80211_STYPE_QOS_DATA >> 4) : 0;
+
+		val = FIELD_PREP(MT_TXD0_TX_BYTES, skb->len + MT_TXD_SIZE) |
+		      FIELD_PREP(MT_TXD0_P_IDX, MT_TX_PORT_IDX_LMAC) |
+		      FIELD_PREP(MT_TXD0_Q_IDX, q_idx);
+		txwi[0] = cpu_to_le32(val);
+
+		val = MT_TXD1_LONG_FORMAT |
+		      FIELD_PREP(MT_TXD1_WLAN_IDX, wcid->idx) |
+		      FIELD_PREP(MT_TXD1_HDR_FORMAT, MT_HDR_FORMAT_802_3) |
+		      FIELD_PREP(MT_TXD1_HDR_INFO,
+				 ethertype >= ETH_P_802_3_MIN ? BIT(4) : 0) |
+		      FIELD_PREP(MT_TXD1_TID, tid) |
+		      FIELD_PREP(MT_TXD1_PKT_FMT, MT_TX_TYPE_CT) |
+		      FIELD_PREP(MT_TXD1_OWN_MAC, mvif->mt76.omac_idx);
+		txwi[1] = cpu_to_le32(val);
+
+		val = FIELD_PREP(MT_TXD2_FRAME_TYPE,
+				 IEEE80211_FTYPE_DATA >> 2) |
+		      FIELD_PREP(MT_TXD2_SUB_TYPE, fc_stype);
+		if (!sta->wme)
+			val |= MT_TXD2_BA_DISABLE;
+		txwi[2] = cpu_to_le32(val);
+
+		val = FIELD_PREP(MT_TXD3_REM_TX_COUNT,
+				 msta->rate_count ?: 8);
+		if (has_key)
+			val |= MT_TXD3_PROTECT_FRAME;
+		txwi[3] = cpu_to_le32(val);
+
+		txwi[4] = 0;
+		txwi[5] = !ieee80211_hw_check(mphy->hw, SUPPORTS_PS) ?
+			  cpu_to_le32(MT_TXD5_SW_POWER_MGMT) : 0;
+		txwi[6] = 0;
+
+		val = FIELD_PREP(MT_TXD7_TYPE, IEEE80211_FTYPE_DATA >> 2) |
+		      FIELD_PREP(MT_TXD7_SUB_TYPE, fc_stype) |
+		      FIELD_PREP(MT_TXD7_SPE_IDX, 0x18);
+		txwi[7] = cpu_to_le32(val);
+
+		txp = (struct mt76_connac_fw_txp *)((u8 *)txwi + MT_TXD_SIZE);
+		memset(txp, 0, sizeof(*txp));
+		txp->buf[0] = cpu_to_le32(addr);
+		txp->len[0] = cpu_to_le16(skb->len);
+		txp->nbuf = 1;
+		txp->flags = cpu_to_le16(MT_CT_INFO_APPLY_TXD);
+		if (!has_key)
+			txp->flags |= cpu_to_le16(MT_CT_INFO_NONE_CIPHER_FRAME);
+		txp->bss_idx = mvif->mt76.idx;
+		txp->token = cpu_to_le16(id);
+		rept_wds_wcid = (u8 *)&txp->rept_wds_wcid;
+		*rept_wds_wcid = 0xff;
+
+		dma_sync_single_for_device(mdev->dma_dev, t->dma_addr,
+					   mdev->drv->txwi_size, DMA_TO_DEVICE);
+
+		buf[0].addr = t->dma_addr;
+		buf[0].len = MT_TXD_SIZE + sizeof(*txp);
+		buf[0].skip_unmap = true;
+		buf[1].addr = addr;
+		buf[1].len = min_t(u16, skb->len, MT_CT_PARSE_LEN);
+		buf[1].skip_unmap = true;
+
+		mt76_dma_add_tx_buf(mdev, q, buf, MT_CT_DMA_BUF_NUM, t);
+		sent++;
+		continue;
+defer:
+		__skb_queue_tail(&fallback, skb);
+	}
+
+	if (sent)
+		mt76_queue_kick(dev, q);
+
+	spin_unlock_bh(&q->lock);
+	rcu_read_unlock();
+
+	if (pm_awake)
+		mt76_connac_pm_unref(mphy, &dev->pm);
+
+	skb_queue_splice_tail(&fallback, queue);
+
+	return sent;
 }
 
 static void

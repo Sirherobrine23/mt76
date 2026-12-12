@@ -141,6 +141,7 @@ struct mt7615_sta {
 struct mt7615_vif {
 	struct mt76_vif_link mt76; /* must be first */
 	struct mt7615_sta sta;
+	struct mt7615_phy *phy;
 	bool sta_added;
 };
 
@@ -453,6 +454,8 @@ mt7615_get_macwork_timeout(struct mt7615_dev *dev)
 }
 
 void mt7615_dma_reset(struct mt7615_dev *dev);
+unsigned int mt7615_whnat_tx(struct net_device *netdev,
+			     struct sk_buff_head *queue, void *priv);
 void mt7615_scan_work(struct work_struct *work);
 void mt7615_roc_work(struct work_struct *work);
 void mt7615_roc_timer(struct timer_list *timer);
